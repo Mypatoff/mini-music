@@ -10,7 +10,26 @@ Works with anything that speaks MPRIS over D-Bus (Spotify, Brave, Firefox, mpv, 
 sudo pacman -S python python-gobject gtk4 libadwaita
 ```
 
-## Run
+## Install
+
+Arch (builds a package from this repo, installs deps for you):
+
+```
+git clone https://github.com/Mypatoff/mini-music.git
+cd mini-music
+makepkg -si
+```
+
+Any distro:
+
+```
+sudo make install            # to /usr/local; PREFIX=~/.local for a user install (no sudo)
+sudo make uninstall
+```
+
+Then run `mini-music`, or find "Mini Music" in your launcher.
+
+## Run from source
 
 ```
 ./mini-music.py
@@ -24,5 +43,5 @@ New windows are tiled by default; to float it:
 
 ```
 for_window [class="mini-music"] floating enable, resize set 440 150, move position center
-bindsym $mod+m exec /path/to/mini-music.py
+bindsym $mod+m exec mini-music
 ```

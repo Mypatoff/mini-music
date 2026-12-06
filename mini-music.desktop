@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mini Music
+Comment=Tiny media controller: now playing, play/pause, next, previous
+Exec=mini-music
+Icon=multimedia-player
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=mini-music
