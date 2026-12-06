@@ -5,14 +5,30 @@ Shows what is playing and in which player, with prev / play-pause / next and
 a seek bar. Works with anything that speaks MPRIS: Spotify, Firefox, Chromium,
 mpv, VLC, mpd (via mpd-mpris), etc.
 
-Keys: space = play/pause, left/right = previous/next, Esc or q = quit.
+It lives in the background and pops up on demand:
+  mini-music --toggle      show / hide (bind this to a key)
+  mini-music --show|--hide
+  mini-music --hidden      start in the background without showing
+  mini-music --quit        stop the background instance
+  mini-music --corner top-right|top-left|bottom-right|bottom-left
+  mini-music --no-hot-corner
+
+Push the mouse into the chosen screen corner and it slides in; move away and
+it hides again. On X11 the popup is an override-redirect window (like dunst):
+the window manager never tiles it or steals focus.
+
+Keys (when focused): space = play/pause, left/right = previous/next,
+Esc or q = hide, Ctrl+Q = quit.
 Click the player name to cycle through players when several are running.
 """
+import ctypes
+import ctypes.util
 import hashlib
 import os
 import sys
 import threading
 import urllib.request
+import warnings
 from urllib.parse import unquote, urlparse
 
 import gi
@@ -22,12 +38,26 @@ gi.require_version("Adw", "1")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
+try:
+    gi.require_version("GdkX11", "4.0")
+    from gi.repository import GdkX11  # noqa: E402
+except (ValueError, ImportError):
+    GdkX11 = None
+
+# GdkX11.X11Surface.get_xid is flagged deprecated but is the only way to get the XID.
+warnings.filterwarnings("ignore", message=".*GdkX11.*")
+
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 OBJ_PATH = "/org/mpris/MediaPlayer2"
 ROOT_IFACE = "org.mpris.MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 ART = 128  # album art size in px
+WIN_W, WIN_H = 440, 160  # popup size (also used for placement before it is mapped)
+EDGE_GAP = 12  # px between the popup and the screen edge
+CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left")
+HIDE_DELAY = 1200  # ms the pointer may stay away before an auto-hide popup closes
+HIDE_SLACK = 48  # px around the popup that still count as "on it"
 CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "mini-music"
 )
@@ -122,6 +152,80 @@ class Mpris:
                       Gio.DBusCallFlags.NONE, -1, None, None)
 
 
+class XSetWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong), ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong), ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int), ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("cursor", ctypes.c_ulong),
+    ]
+
+
+class X11:
+    """The few Xlib calls GTK4 can't do: pointer position, positioning, and
+    override-redirect (so a window manager like i3 leaves the popup alone)."""
+
+    CW_OVERRIDE_REDIRECT = 1 << 9
+
+    def __init__(self):
+        self.ok = False
+        lib = ctypes.util.find_library("X11")
+        if not lib or GdkX11 is None or not isinstance(Gdk.Display.get_default(), GdkX11.X11Display):
+            return
+        x = ctypes.CDLL(lib)
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XQueryPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint)]
+        x.XChangeWindowAttributes.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.POINTER(XSetWindowAttributes)]
+        x.XMoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+        x.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        x.XFlush.argtypes = [ctypes.c_void_p]
+        self.x = x
+        self.dpy = x.XOpenDisplay(None)
+        if not self.dpy:
+            return
+        self.root = x.XDefaultRootWindow(self.dpy)
+        self.ok = True
+
+    def pointer(self):
+        root, child = ctypes.c_ulong(), ctypes.c_ulong()
+        rx, ry, wx, wy = (ctypes.c_int() for _ in range(4))
+        mask = ctypes.c_uint()
+        self.x.XQueryPointer(self.dpy, self.root, ctypes.byref(root), ctypes.byref(child),
+                             ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx),
+                             ctypes.byref(wy), ctypes.byref(mask))
+        return rx.value, ry.value
+
+    def set_override_redirect(self, xid):
+        attrs = XSetWindowAttributes()
+        attrs.override_redirect = 1
+        self.x.XChangeWindowAttributes(self.dpy, xid, self.CW_OVERRIDE_REDIRECT,
+                                       ctypes.byref(attrs))
+        self.x.XFlush(self.dpy)
+
+    def move(self, xid, x, y):
+        self.x.XMoveWindow(self.dpy, xid, int(x), int(y))
+        self.x.XRaiseWindow(self.dpy, xid)
+        self.x.XFlush(self.dpy)
+
+    def focus(self, xid):
+        self.x.XSetInputFocus(self.dpy, xid, 2, 0)  # RevertToParent, CurrentTime
+        self.x.XFlush(self.dpy)
+
+
 class MiniMusic(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Mini Music",
@@ -142,8 +246,20 @@ class MiniMusic(Gtk.ApplicationWindow):
         self.art_cache = {}
         self._refresh_source = 0
 
+        self.x11 = X11()
+        self.corner = "top-right"
+        self.hot_corner = True
+        self.shown = False
+        self.autohide = False
+        self._away_since = None   # monotonic ms when the pointer left the popup
+        self._corner_hits = 0     # consecutive polls with the pointer in the corner
+        self._armed = True        # re-arm only after the pointer leaves the corner
+        self._geom = (0, 0)       # where the popup currently sits (device px)
+
         self._build_ui()
         self._wire_keys()
+        # Closing (Alt+F4, WM) just hides: the background instance keeps running.
+        self.connect("close-request", lambda *_: (self.hide_overlay(), True)[1])
 
         # React instantly to player changes; the timer keeps the position fresh.
         bus = self.mpris.bus
@@ -153,6 +269,7 @@ class MiniMusic(Gtk.ApplicationWindow):
                              "NameOwnerChanged", None, None,
                              Gio.DBusSignalFlags.NONE, self._on_signal)
         GLib.timeout_add(1000, self._tick)
+        GLib.timeout_add(80, self._poll_pointer)
         self.refresh()
 
     # ---------- UI ----------
@@ -254,10 +371,12 @@ class MiniMusic(Gtk.ApplicationWindow):
     def _wire_keys(self):
         keys = Gtk.EventControllerKey()
 
-        def on_key(_c, keyval, _code, _state):
+        def on_key(_c, keyval, _code, state):
             name = Gdk.keyval_name(keyval)
-            if name in ("Escape", "q"):
-                self.close()
+            if name == "q" and state & Gdk.ModifierType.CONTROL_MASK:
+                self.get_application().quit()
+            elif name in ("Escape", "q"):
+                self.hide_overlay()
             elif name == "space":
                 self.send("PlayPause")
             elif name == "Right":
@@ -270,6 +389,112 @@ class MiniMusic(Gtk.ApplicationWindow):
 
         keys.connect("key-pressed", on_key)
         self.add_controller(keys)
+
+    # ---------- show / hide ----------
+    def _monitors(self):
+        """[(x, y, w, h)] in device pixels."""
+        out = []
+        mons = Gdk.Display.get_default().get_monitors()
+        for i in range(mons.get_n_items()):
+            m = mons.get_item(i)
+            g, f = m.get_geometry(), m.get_scale_factor()
+            out.append((g.x * f, g.y * f, g.width * f, g.height * f))
+        return out
+
+    def _monitor_at(self, px, py):
+        mons = self._monitors()
+        for m in mons:
+            if m[0] <= px < m[0] + m[2] and m[1] <= py < m[1] + m[3]:
+                return m
+        return mons[0] if mons else (0, 0, 1920, 1080)
+
+    def _place(self, px, py):
+        mx, my, mw, mh = self._monitor_at(px, py)
+        x = mx + EDGE_GAP if "left" in self.corner else mx + mw - WIN_W - EDGE_GAP
+        y = my + EDGE_GAP if "top" in self.corner else my + mh - WIN_H - EDGE_GAP
+        return x, y
+
+    def show_overlay(self, focus=True, autohide=False):
+        self.autohide = autohide
+        self._away_since = None
+        if self.shown:
+            return
+        self.refresh()
+        self.realize()
+        xid = None
+        surface = self.get_surface()
+        if self.x11.ok and GdkX11 and isinstance(surface, GdkX11.X11Surface):
+            xid = surface.get_xid()
+            px, py = self.x11.pointer()
+            self._geom = self._place(px, py)
+            self.x11.set_override_redirect(xid)  # must happen while unmapped
+            self.x11.move(xid, *self._geom)
+        self.shown = True
+        self.present()
+        if xid:
+            # GDK may reposition on map; assert our position (and focus) afterwards.
+            def settle():
+                self.x11.move(xid, *self._geom)
+                if focus:
+                    self.x11.focus(xid)
+                return False
+            GLib.timeout_add(30, settle)
+            GLib.timeout_add(150, settle)
+
+    def hide_overlay(self):
+        if not self.shown:
+            return
+        self.shown = False
+        self.autohide = False
+        self.set_visible(False)
+
+    def toggle(self):
+        if self.shown:
+            self.hide_overlay()
+        else:
+            self.show_overlay(focus=True)
+
+    def _poll_pointer(self):
+        """Hot-corner reveal and pointer-leave auto-hide (X11 only)."""
+        if not self.x11.ok:
+            return True
+        px, py = self.x11.pointer()
+        if self.shown:
+            if self.autohide:
+                x, y = self._geom
+                near = (x - HIDE_SLACK <= px <= x + WIN_W + HIDE_SLACK
+                        and y - HIDE_SLACK <= py <= y + WIN_H + HIDE_SLACK)
+                now = GLib.get_monotonic_time() // 1000
+                if near:
+                    self._away_since = None
+                elif self._away_since is None:
+                    self._away_since = now
+                elif now - self._away_since > HIDE_DELAY:
+                    self.hide_overlay()
+            return True
+        if not self.hot_corner:
+            return True
+        in_corner = self._in_hot_corner(px, py)
+        if not in_corner:
+            self._armed, self._corner_hits = True, 0
+        elif self._armed:
+            self._corner_hits += 1
+            if self._corner_hits >= 2:  # ~160 ms dwell, ignores accidental flicks
+                self._armed = False
+                self.show_overlay(focus=False, autohide=True)
+        return True
+
+    def _in_hot_corner(self, px, py):
+        mons = self._monitors()
+        if not mons:
+            return False
+        left = min(m[0] for m in mons)
+        top = min(m[1] for m in mons)
+        right = max(m[0] + m[2] for m in mons) - 1
+        bottom = max(m[1] + m[3] for m in mons) - 1
+        cx = left if "left" in self.corner else right
+        cy = top if "top" in self.corner else bottom
+        return abs(px - cx) <= 1 and abs(py - cy) <= 1
 
     # ---------- behaviour ----------
     def send(self, method):
@@ -302,11 +527,13 @@ class MiniMusic(Gtk.ApplicationWindow):
 
     def _deferred_refresh(self):
         self._refresh_source = 0
-        self.refresh()
+        if self.shown:
+            self.refresh()
         return False
 
     def _tick(self):
-        self.refresh()
+        if self.shown:  # no need to poll players while hidden
+            self.refresh()
         return True
 
     def refresh(self):
@@ -463,17 +690,57 @@ class MiniMusic(Gtk.ApplicationWindow):
 class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id="org.local.MiniMusic",
-                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+        N, S = GLib.OptionArg.NONE, GLib.OptionArg.STRING
+        for name, arg, desc in (
+            ("toggle", N, "Show the popup, or hide it if it is showing"),
+            ("show", N, "Show the popup"),
+            ("hide", N, "Hide the popup"),
+            ("hidden", N, "Start in the background without showing the popup"),
+            ("quit", N, "Stop the background instance"),
+            ("corner", S, "Popup / hot corner: " + ", ".join(CORNERS) + " (default top-right)"),
+            ("no-hot-corner", N, "Do not reveal the popup when the mouse hits the corner"),
+        ):
+            self.add_main_option(name, 0, GLib.OptionFlags.NONE, arg, desc,
+                                 "CORNER" if arg == S else None)
 
-    def do_activate(self):
-        win = self.props.active_window
-        if not win:
+    def do_command_line(self, cmd):
+        opts = cmd.get_options_dict()
+        has = opts.contains
+        corner = opts.lookup_value("corner", None)
+        if corner is not None and corner.get_string() not in CORNERS:
+            cmd.printerr(f"mini-music: --corner must be one of: {', '.join(CORNERS)}\n")
+            return 2
+
+        first = self.win is None
+        if first:
+            if has("quit"):
+                return 0
             css = Gtk.CssProvider()
             css.load_from_data(CSS)
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-            win = MiniMusic(self)
-        win.present()
+            self.win = MiniMusic(self)
+            self.hold()  # keep running in the background while the popup is hidden
+
+        win = self.win
+        if corner is not None:
+            win.corner = corner.get_string()
+        if has("no-hot-corner"):
+            win.hot_corner = False
+
+        if has("quit"):
+            self.quit()
+        elif has("hide"):
+            win.hide_overlay()
+        elif has("toggle"):
+            win.toggle()
+        elif has("show"):
+            win.show_overlay(focus=True)
+        elif not (first and has("hidden")):
+            win.show_overlay(focus=True)  # plain launch (or launcher click) shows it
+        return 0
 
 
 if __name__ == "__main__":

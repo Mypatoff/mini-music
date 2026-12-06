@@ -5,5 +5,10 @@ Comment=Tiny media controller: now playing, play/pause, next, previous
 Exec=mini-music
 Icon=multimedia-player
 Terminal=false
+Actions=Toggle;
 Categories=AudioVideo;Audio;Player;
 StartupWMClass=mini-music
+
+[Desktop Action Toggle]
+Name=Show / hide
+Exec=mini-music --toggle
