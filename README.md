@@ -42,6 +42,6 @@ Keys: `space` play/pause, `←`/`→` previous/next, `Esc` or `q` quit. If sever
 New windows are tiled by default; to float it:
 
 ```
-for_window [class="mini-music"] floating enable, resize set 440 150, move position center
+for_window [class="mini-music"] floating enable, move position center
 bindsym $mod+m exec mini-music
 ```

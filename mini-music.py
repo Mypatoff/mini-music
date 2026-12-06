@@ -19,25 +19,56 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
 OBJ_PATH = "/org/mpris/MediaPlayer2"
 ROOT_IFACE = "org.mpris.MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
+ART = 128  # album art size in px
 CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "mini-music"
 )
 
 CSS = b"""
-.art { border-radius: 10px; }
-.art-box { border-radius: 10px; background: alpha(currentColor, 0.08); }
-.where { font-size: 0.85em; }
-.where-multi:hover { text-decoration: underline; }
-.time { font-size: 0.8em; font-feature-settings: "tnum"; }
-scale trough { min-height: 4px; }
+window.mini, window.mini.csd { background: #121212; color: #f4f4f4;
+                               box-shadow: none; border-radius: 0; margin: 0; }
+window.mini decoration { box-shadow: none; border-radius: 0; margin: 0; }
+.card { background-color: #121212; }
+.art-box { border-radius: 12px; background: rgba(255,255,255,0.07);
+           box-shadow: 0 6px 18px rgba(0,0,0,0.55); }
+.art-box image.art { border-radius: 12px; }
+.title { font-size: 1.2em; font-weight: 700; }
+.artist { color: rgba(255,255,255,0.68); }
+.time { font-size: 0.78em; color: rgba(255,255,255,0.55);
+        font-feature-settings: "tnum"; }
+.chip { background: rgba(255,255,255,0.10); color: rgba(255,255,255,0.8);
+        border-radius: 99px; padding: 2px 10px; font-size: 0.78em; }
+.chip.multi:hover { background: rgba(255,255,255,0.20); }
+button.sec { background: transparent; color: rgba(255,255,255,0.85); box-shadow: none;
+             border: none; border-radius: 99px; min-width: 34px; min-height: 34px;
+             padding: 0; }
+button.sec:hover { background: rgba(255,255,255,0.12); }
+button.sec:disabled { color: rgba(255,255,255,0.25); }
+button.main { background: #ffffff; color: #121212; box-shadow: none; border: none;
+              border-radius: 99px; min-width: 42px; min-height: 42px; padding: 0; }
+button.main:hover { background: #e4e4e4; }
+button.main:disabled { background: rgba(255,255,255,0.25); color: rgba(0,0,0,0.4); }
+scale { min-height: 16px; padding: 0; }
+scale trough { background: rgba(255,255,255,0.20); min-height: 4px; border-radius: 99px; }
+scale highlight { background: #ffffff; border-radius: 99px; }
+scale:disabled highlight { background: rgba(255,255,255,0.35); }
+scale slider { background: #ffffff; min-width: 12px; min-height: 12px; margin: -4px;
+               border-radius: 99px;
+               box-shadow: none; border: none; outline: none; opacity: 0;
+               transition: opacity 120ms; }
+scale:hover slider { opacity: 1; }
+tooltip { background: #2a2a2a; color: #f4f4f4; }
 """
+
+DEFAULT_TINT = (70, 70, 80)
 
 
 def fmt_time(us):
@@ -91,10 +122,18 @@ class Mpris:
                       Gio.DBusCallFlags.NONE, -1, None, None)
 
 
-class MiniMusic(Adw.ApplicationWindow):
+class MiniMusic(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Mini Music",
-                         default_width=440, default_height=150, resizable=False)
+                         default_width=440, default_height=-1, resizable=False,
+                         decorated=False)  # plain GTK window: no shadow margin, i3 draws the frame
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        self.add_css_class("mini")
+        self.tint_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), self.tint_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.set_tint(DEFAULT_TINT)
         self.mpris = Mpris()
         self.players = {}
         self.current = None
@@ -117,38 +156,51 @@ class MiniMusic(Adw.ApplicationWindow):
         self.refresh()
 
     # ---------- UI ----------
+    def set_tint(self, rgb):
+        """Gradient background tinted by the album art, kept dark for contrast."""
+        r, g, b = rgb
+        m = max(r, g, b)
+        if m > 150:
+            r, g, b = (int(c * 150 / m) for c in (r, g, b))
+        css = (f".card {{ background-image: linear-gradient(135deg, "
+               f"rgba({r},{g},{b},0.75) 0%, rgba(18,18,18,1) 85%); }}")
+        if hasattr(self.tint_provider, "load_from_string"):
+            self.tint_provider.load_from_string(css)
+        else:
+            self.tint_provider.load_from_data(css.encode())
+
     def _build_ui(self):
         # Gtk.Image (not Picture) so the art is pinned to pixel_size instead of
         # growing to the texture's native size.
-        self.art_picture = Gtk.Image(pixel_size=110)
+        self.art_picture = Gtk.Image(pixel_size=ART)
         self.art_picture.add_css_class("art")
-        placeholder = Gtk.Image(icon_name="audio-x-generic-symbolic", pixel_size=40,
-                                opacity=0.5)
+        placeholder = Gtk.Image(icon_name="audio-x-generic-symbolic", pixel_size=44,
+                                opacity=0.45)
         self.art_stack = Gtk.Stack()
         self.art_stack.add_named(placeholder, "placeholder")
         self.art_stack.add_named(self.art_picture, "art")
         self.art_stack.add_css_class("art-box")
         self.art_stack.set_overflow(Gtk.Overflow.HIDDEN)
-        self.art_stack.set_size_request(110, 110)
+        self.art_stack.set_size_request(ART, ART)
         self.art_stack.set_valign(Gtk.Align.CENTER)
         self.art_stack.set_halign(Gtk.Align.START)
         self.art_stack.set_hexpand(False)
 
         self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
-        self.title.add_css_class("title-4")
+        self.title.add_css_class("title")
         self.artist = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
-        self.artist.add_css_class("dim-label")
-        self.where = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
-        self.where.add_css_class("where")
+        self.artist.add_css_class("artist")
+
+        self.where = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, valign=Gtk.Align.CENTER)
+        self.where.add_css_class("chip")
         click = Gtk.GestureClick()
         click.connect("released", lambda *_: self.cycle_player())
         self.where.add_controller(click)
 
-        self.pos_label = Gtk.Label(label="0:00", xalign=0)
-        self.len_label = Gtk.Label(label="0:00", xalign=1)
+        self.pos_label = Gtk.Label(label="0:00", xalign=0, width_chars=4)
+        self.len_label = Gtk.Label(label="0:00", xalign=1, width_chars=4)
         for lbl in (self.pos_label, self.len_label):
             lbl.add_css_class("time")
-            lbl.add_css_class("dim-label")
         self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 1)
         self.scale.set_draw_value(False)
         self.scale.set_hexpand(True)
@@ -159,33 +211,43 @@ class MiniMusic(Adw.ApplicationWindow):
         seek.append(self.scale)
         seek.append(self.len_label)
 
-        self.btn_prev = self._button("media-skip-backward-symbolic", "Previous", "Previous")
-        self.btn_play = self._button("media-playback-start-symbolic", "Play / Pause", "PlayPause")
-        self.btn_next = self._button("media-skip-forward-symbolic", "Next", "Next")
-        self.btn_play.add_css_class("suggested-action")
-        self.btn_play.add_css_class("circular")
-        controls = Gtk.Box(spacing=6, halign=Gtk.Align.START)
+        self.btn_prev = self._button("media-skip-backward-symbolic", "Previous", "Previous", "sec")
+        self.btn_play = self._button("media-playback-start-symbolic", "Play / Pause", "PlayPause", "main")
+        self.btn_next = self._button("media-skip-forward-symbolic", "Next", "Next", "sec")
+        controls = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         for b in (self.btn_prev, self.btn_play, self.btn_next):
             controls.append(b)
 
-        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
-        info.append(self.title)
-        info.append(self.artist)
-        info.append(self.where)
-        info.append(seek)
-        info.append(controls)
+        bottom = Gtk.CenterBox()
+        bottom.set_start_widget(controls)
+        bottom.set_end_widget(self.where)
 
-        row = Gtk.Box(spacing=14, margin_top=12, margin_bottom=12,
-                      margin_start=12, margin_end=14)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        text.append(self.title)
+        text.append(self.artist)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True,
+                       valign=Gtk.Align.CENTER)
+        info.append(text)
+        info.append(seek)
+        info.append(bottom)
+
+        row = Gtk.Box(spacing=16, margin_top=16, margin_bottom=16,
+                      margin_start=16, margin_end=18)
         row.append(self.art_stack)
         row.append(info)
 
-        handle = Gtk.WindowHandle()
-        handle.set_child(row)
-        self.set_content(handle)
+        card = Gtk.Box()  # carries the gradient; margins live on the inner row
+        card.add_css_class("card")
+        card.append(row)
 
-    def _button(self, icon, tip, method):
+        handle = Gtk.WindowHandle()
+        handle.set_child(card)
+        self.set_child(handle)
+
+    def _button(self, icon, tip, method, kind):
         b = Gtk.Button(icon_name=icon, tooltip_text=tip)
+        b.add_css_class(kind)
         b.connect("clicked", lambda *_: self.send(method))
         return b
 
@@ -273,7 +335,7 @@ class MiniMusic(Adw.ApplicationWindow):
         if not p:
             self.title.set_label("Nothing playing")
             self.artist.set_label("Start a player and it will show up here")
-            self.where.set_label("")
+            self.where.set_visible(False)
             self.pos_label.set_label("0:00")
             self.len_label.set_label("0:00")
             self.scale.set_sensitive(False)
@@ -300,14 +362,16 @@ class MiniMusic(Adw.ApplicationWindow):
         glyph = {"Playing": "▶", "Paused": "⏸"}.get(status, "■")
         where = f"{glyph}  {self.mpris.identity(self.current)}"
         n = len(self.players)
+        self.where.set_visible(True)
         if n > 1:
             idx = list(self.players).index(self.current) + 1
-            where += f"   ({idx}/{n} players — click to switch)"
-        self.where.set_label(where)
-        if n > 1:
-            self.where.add_css_class("where-multi")
+            where += f"  ·  {idx}/{n}"
+            self.where.add_css_class("multi")
+            self.where.set_tooltip_text("Click to switch player")
         else:
-            self.where.remove_css_class("where-multi")
+            self.where.remove_css_class("multi")
+            self.where.set_tooltip_text(None)
+        self.where.set_label(where)
 
         can_control = p.get("CanControl", True)
         self.btn_prev.set_sensitive(can_control and p.get("CanGoPrevious", True))
@@ -335,12 +399,14 @@ class MiniMusic(Adw.ApplicationWindow):
         self.art_url = url
         if not url:
             self.art_stack.set_visible_child_name("placeholder")
+            self.set_tint(DEFAULT_TINT)
             return
-        tex = self.art_cache.get(url)
-        if tex:
-            self._show_art(tex)
+        hit = self.art_cache.get(url)
+        if hit:
+            self._show_art(*hit)
             return
         self.art_stack.set_visible_child_name("placeholder")
+        self.set_tint(DEFAULT_TINT)
         threading.Thread(target=self._load_art, args=(url,), daemon=True).start()
 
     def _load_art(self, url):
@@ -364,19 +430,34 @@ class MiniMusic(Adw.ApplicationWindow):
         except Exception as e:  # noqa: BLE001 - art is best-effort
             print(f"art load failed: {e}", file=sys.stderr)
 
+    @staticmethod
+    def _average_color(data):
+        """Average colour of an image (1x1 area-average downscale)."""
+        try:
+            loader = GdkPixbuf.PixbufLoader()
+            loader.write(data)
+            loader.close()
+            px = loader.get_pixbuf().scale_simple(1, 1, GdkPixbuf.InterpType.HYPER)
+            r, g, b = px.get_pixels()[:3]
+            return (r, g, b)
+        except (GLib.Error, AttributeError):
+            return DEFAULT_TINT
+
     def _art_loaded(self, url, data):
         try:
             tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
         except GLib.Error:
             return False
-        self.art_cache[url] = tex
+        color = self._average_color(data)
+        self.art_cache[url] = (tex, color)
         if url == self.art_url:
-            self._show_art(tex)
+            self._show_art(tex, color)
         return False
 
-    def _show_art(self, tex):
+    def _show_art(self, tex, color):
         self.art_picture.set_from_paintable(tex)
         self.art_stack.set_visible_child_name("art")
+        self.set_tint(color)
 
 
 class App(Adw.Application):
